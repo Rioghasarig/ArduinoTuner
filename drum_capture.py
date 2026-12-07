@@ -2,9 +2,9 @@
 """Drum strike recorder for DrumCaptureReduced.ino (protocol version 3).
 
 Detect events using per-buffer population standard deviation > 30 mV on
-any enabled ADC. Keep the triggering packet and next four consecutive
-packets. Ignore triggers during capture. Display original voltages in
-stacked plots with nominal inter-buffer gaps and clickable event history.
+any enabled ADC. Each triggering packet is recorded as one event and
+displayed (original voltages, one stacked plot per channel) with a
+clickable event history.
 History is retained in memory until the application closes.
 """
 import argparse
@@ -26,7 +26,6 @@ HEADER = struct.Struct('<4sBBHIII')
 VERSION = 3
 VREF = 3.3
 TRIGGER_MV = 30.0
-EVENT_BUFFERS = 5
 PINS = {1: 'A0', 2: 'A10', 3: 'A8'}
 
 @dataclass
@@ -42,14 +41,10 @@ class Packet:
     def channels(self):
         return [i + 1 for i in range(3) if self.mask & (1 << i)]
 
-    @property
-    def config(self):
-        return self.mask, self.n, self.rate, self.period
-
 @dataclass
 class Event:
     time: str
-    packets: list
+    packet: Packet
     trigger_channels: list
     trigger_std_mv: np.ndarray
 
@@ -86,25 +81,13 @@ class Decoder:
 class Detector:
     def __init__(self, threshold):
         self.threshold = threshold
-        self.pending = None
 
     def feed(self, p):
-        if self.pending is not None:
-            last = self.pending.packets[-1]
-            if p.config != last.config or p.seq != (last.seq + 1) & 0xffffffff:
-                self.pending = None
-                return None, 'Incomplete event discarded (packet gap or configuration change)'
-            self.pending.packets.append(p)
-            if len(self.pending.packets) == EVENT_BUFFERS:
-                event = self.pending
-                self.pending = None
-                return event, 'Event recorded; armed'
-            return None, f'Capturing {len(self.pending.packets)}/{EVENT_BUFFERS}'
         std = np.std(p.volts, axis=0) * 1000
         triggers = [ch for ch, s in zip(p.channels, std) if s > self.threshold]
         if triggers:
-            self.pending = Event(datetime.now().strftime('%H:%M:%S.%f')[:-3], [p], triggers, std)
-            return None, 'Triggered: ADC ' + ', '.join(map(str, triggers))
+            event = Event(datetime.now().strftime('%H:%M:%S.%f')[:-3], p, triggers, std)
+            return event, 'Event recorded: ADC ' + ', '.join(map(str, triggers))
         return None, 'Armed | ' + '  '.join(f'ADC{ch}: {s:.1f} mV SD' for ch, s in zip(p.channels, std))
 
 def reader(args, messages, stop):
@@ -198,19 +181,17 @@ class App:
 
     def draw_event(self, index):
         event = self.events[index]
-        first = event.packets[0]
+        packet = event.packet
         self.fig.clear()
-        axes = self.fig.subplots(len(first.channels), 1, sharex=True, squeeze=False)[:, 0]
-        for col, (ch, ax) in enumerate(zip(first.channels, axes)):
-            for k, packet in enumerate(event.packets):
-                t = k * first.period + np.arange(packet.n) * 1000.0 / packet.rate
-                # Plot separately: no fabricated line across unsampled gaps.
-                ax.plot(t, packet.volts[:, col], color='C0', linewidth=0.9)
+        axes = self.fig.subplots(len(packet.channels), 1, sharex=True, squeeze=False)[:, 0]
+        t = np.arange(packet.n) * 1000.0 / packet.rate
+        for col, (ch, ax) in enumerate(zip(packet.channels, axes)):
+            ax.plot(t, packet.volts[:, col], color='C0', linewidth=0.9)
             ax.set_ylabel(f'ADC{ch} ({PINS[ch]})\nVoltage (V)')
             ax.grid(True, alpha=0.25)
             ax.set_title(f'Trigger-buffer SD: {event.trigger_std_mv[col]:.1f} mV', loc='left', fontsize=9)
-        axes[-1].set_xlabel('Nominal time since triggering buffer start (ms)')
-        self.fig.suptitle(f'Event {index + 1} | {event.time} | Trigger: ' + ', '.join(f'ADC{c}' for c in event.trigger_channels) + f' | {first.rate:,} Hz')
+        axes[-1].set_xlabel('Time since buffer start (ms)')
+        self.fig.suptitle(f'Event {index + 1} | {event.time} | Trigger: ' + ', '.join(f'ADC{c}' for c in event.trigger_channels) + f' | {packet.rate:,} Hz')
         self.canvas.draw_idle()
 
     def close(self):
